@@ -21,7 +21,7 @@ import com.example.demo.dto.UserDTO;
 import jakarta.validation.Valid;
 
 @RestController
-@CrossOrigin(origins = "${spring.web.cors.allowed-origins:http://localhost:5174}")
+@CrossOrigin(origins = "${spring.web.cors.allowed-origins:http://localhost:5174}", allowCredentials = "true")
 @RequestMapping("/api/users")
 public class UserController {
 

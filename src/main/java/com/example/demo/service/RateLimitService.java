@@ -15,9 +15,13 @@ import java.util.concurrent.atomic.AtomicInteger;
 @Service
 public class RateLimitService {
 
-    private record Window(AtomicInteger count, long windowStartEpochSeconds) {}
+    private record Window(AtomicInteger count, long windowStartEpochSeconds, int windowSeconds) {}
+
+    private static final int MAX_ENTRIES = 10_000;
+    private static final long SWEEP_INTERVAL_SECONDS = 60L;
 
     private final ConcurrentHashMap<String, Window> attempts = new ConcurrentHashMap<>();
+    private volatile long lastSweepEpochSeconds = 0L;
 
     /**
      * @param key         identifies the caller+action, e.g. "login:203.0.113.4"
@@ -27,14 +31,25 @@ public class RateLimitService {
      */
     public boolean tryAcquire(String key, int maxAttempts, int windowSeconds) {
         long now = Instant.now().getEpochSecond();
+        if (attempts.size() >= MAX_ENTRIES || now - lastSweepEpochSeconds >= SWEEP_INTERVAL_SECONDS) {
+            sweepExpired(now);
+        }
         Window window = attempts.compute(key, (k, existing) -> {
-            if (existing == null || now - existing.windowStartEpochSeconds() >= windowSeconds) {
-                return new Window(new AtomicInteger(1), now);
+            if (existing == null || now - existing.windowStartEpochSeconds() >= existing.windowSeconds()) {
+                return new Window(new AtomicInteger(1), now, windowSeconds);
             }
             existing.count().incrementAndGet();
             return existing;
         });
         return window.count().get() <= maxAttempts;
+    }
+
+    private void sweepExpired(long now) {
+        lastSweepEpochSeconds = now;
+        attempts.entrySet().removeIf(entry -> {
+            Window w = entry.getValue();
+            return now - w.windowStartEpochSeconds() >= w.windowSeconds();
+        });
     }
 
     /** Test-only hook to reset all counters between test cases sharing the Spring context. */

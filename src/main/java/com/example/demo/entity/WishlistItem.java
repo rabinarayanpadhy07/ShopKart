@@ -15,7 +15,7 @@ public class WishlistItem {
 
     @ManyToOne(fetch = FetchType.LAZY)
     @JoinColumn(name = "user_id", nullable = false)
-    @com.fasterxml.jackson.annotation.JsonIgnoreProperties({"password", "cartItems", "createdAt", "updatedAt", "role"})
+    @com.fasterxml.jackson.annotation.JsonIgnoreProperties({"password", "email", "cartItems", "createdAt", "updatedAt", "role"})
     private User user;
 
     @ManyToOne(fetch = FetchType.EAGER)

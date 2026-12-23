@@ -15,9 +15,6 @@ public interface ReviewRepository extends JpaRepository<Review, Integer> {
     @Query("SELECT r FROM Review r WHERE r.user.userId = :userId AND r.product.productId = :productId")
     Optional<Review> findByUserIdAndProductId(int userId, int productId);
 
-    @Query("SELECT COALESCE(AVG(r.rating), 0.0) FROM Review r WHERE r.product.productId = :productId")
-    Double getAverageRatingForProduct(int productId);
-
-    @Query("SELECT COUNT(r) FROM Review r WHERE r.product.productId = :productId")
-    Integer getReviewCountForProduct(int productId);
+    @Query("SELECT COALESCE(AVG(r.rating), 0.0), COUNT(r) FROM Review r WHERE r.product.productId = :productId")
+    Object[] getRatingStatsForProduct(int productId);
 }

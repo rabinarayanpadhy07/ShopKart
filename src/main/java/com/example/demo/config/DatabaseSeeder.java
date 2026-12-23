@@ -18,6 +18,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -367,11 +368,14 @@ public class DatabaseSeeder implements CommandLineRunner {
 
         Optional<User> existingAdminOpt = userRepository.findByEmail(seedAdminEmail.trim());
         if (existingAdminOpt.isPresent()) {
+            // Leave existing password/username untouched on reboot to avoid clobbering
+            // rotated credentials and wasting BCrypt CPU at startup. Ensure ADMIN role.
             User admin = existingAdminOpt.get();
-            admin.setUsername(seedAdminUsername.trim());
-            admin.setPassword(passwordEncoder.encode(seedAdminPassword));
-            admin.setUpdatedAt(LocalDateTime.now());
-            userRepository.save(admin);
+            if (admin.getRole() != Role.ADMIN) {
+                admin.setRole(Role.ADMIN);
+                admin.setUpdatedAt(LocalDateTime.now());
+                userRepository.save(admin);
+            }
             return;
         }
 
@@ -405,16 +409,20 @@ public class DatabaseSeeder implements CommandLineRunner {
             }
         }
 
+        // Preload existing categories in a single query instead of 14 individual lookups
         Map<String, Category> categories = new HashMap<>();
+        for (Category c : categoryRepository.findAll()) {
+            categories.putIfAbsent(c.getCategoryName(), c);
+        }
+
         int created = 0;
         int upgraded = 0;
+        List<ProductImage> pendingImages = new ArrayList<>();
         for (SeedProduct sp : CATALOG) {
-            Category category = categories.computeIfAbsent(sp.category(), this::findOrCreateCategory);
+            Category category = categories.computeIfAbsent(sp.category(), this::createCategory);
 
             Product existing = byName.get(key(sp.name()));
             if (existing == null) {
-                // Only take over a legacy-named row that is still an untouched demo row;
-                // if the admin has customised it, keep it and create this product alongside.
                 for (String legacyName : sp.replaces()) {
                     Product candidate = byName.get(key(legacyName));
                     if (candidate != null && legacyIds.contains(candidate.getProductId())) {
@@ -427,14 +435,20 @@ public class DatabaseSeeder implements CommandLineRunner {
             if (existing == null) {
                 Product product = new Product();
                 product.setCreatedAt(LocalDateTime.now());
-                apply(product, sp, category);
-                byName.put(key(sp.name()), product);
+                Product saved = applyProduct(product, sp, category, false);
+                addPendingImages(pendingImages, saved, sp.images());
+                byName.put(key(sp.name()), saved);
                 created++;
             } else if (legacyIds.remove(existing.getProductId())) {
-                apply(existing, sp, category);
-                byName.put(key(sp.name()), existing);
+                Product saved = applyProduct(existing, sp, category, true);
+                addPendingImages(pendingImages, saved, sp.images());
+                byName.put(key(sp.name()), saved);
                 upgraded++;
             }
+        }
+
+        if (!pendingImages.isEmpty()) {
+            productImageRepository.saveAll(pendingImages);
         }
 
         if (created > 0 || upgraded > 0) {
@@ -442,7 +456,7 @@ public class DatabaseSeeder implements CommandLineRunner {
         }
     }
 
-    private void apply(Product product, SeedProduct sp, Category category) {
+    private Product applyProduct(Product product, SeedProduct sp, Category category, boolean clearExistingImages) {
         product.setName(sp.name());
         product.setBrand(sp.brand());
         product.setDescription(sp.description());
@@ -452,21 +466,25 @@ public class DatabaseSeeder implements CommandLineRunner {
         product.setUpdatedAt(LocalDateTime.now());
         Product saved = productRepository.save(product);
 
-        productImageRepository.deleteByProductId(saved.getProductId());
-        for (String url : sp.images()) {
+        if (clearExistingImages) {
+            productImageRepository.deleteByProductId(saved.getProductId());
+        }
+        return saved;
+    }
+
+    private static void addPendingImages(List<ProductImage> pendingImages, Product saved, List<String> urls) {
+        for (String url : urls) {
             ProductImage image = new ProductImage();
             image.setProduct(saved);
             image.setImageUrl(url);
-            productImageRepository.save(image);
+            pendingImages.add(image);
         }
     }
 
-    private Category findOrCreateCategory(String name) {
-        return categoryRepository.findByCategoryName(name).orElseGet(() -> {
-            Category category = new Category();
-            category.setCategoryName(name);
-            return categoryRepository.save(category);
-        });
+    private Category createCategory(String name) {
+        Category category = new Category();
+        category.setCategoryName(name);
+        return categoryRepository.save(category);
     }
 
     private static String key(String name) {

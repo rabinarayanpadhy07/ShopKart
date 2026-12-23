@@ -3,6 +3,8 @@ package com.example.demo.config;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
+import java.nio.charset.StandardCharsets;
+
 import jakarta.annotation.PostConstruct;
 
 @Component
@@ -41,6 +43,9 @@ public class ProductionConfigurationValidator {
     @Value("${app.database.patch-enabled:false}")
     private boolean databasePatchEnabled;
 
+    @Value("${app.seed.legacy-data:false}")
+    private boolean seedLegacyData;
+
     @PostConstruct
     public void validateProductionSettings() {
         if (!production) {
@@ -52,8 +57,11 @@ public class ProductionConfigurationValidator {
         requireConfigured("RAZORPAY_KEY_SECRET", razorpayKeySecret);
         requireConfigured("GOOGLE_CLIENT_ID", googleClientId);
 
-        if (jwtSecret.startsWith("dev-only")) {
+        if (jwtSecret.startsWith("dev-only") || jwtSecret.startsWith("change-me")) {
             throw new IllegalStateException("JWT_SECRET must be replaced for production.");
+        }
+        if (jwtSecret.getBytes(StandardCharsets.UTF_8).length < 64) {
+            throw new IllegalStateException("JWT_SECRET must be at least 64 bytes long for HS512.");
         }
         if (!cookieSecure || !"None".equalsIgnoreCase(cookieSameSite)) {
             throw new IllegalStateException("Cross-site production auth cookies must use Secure and SameSite=None. Please set AUTH_COOKIE_SECURE=true and AUTH_COOKIE_SAME_SITE=None in your production environment variables.");
@@ -61,7 +69,7 @@ public class ProductionConfigurationValidator {
         if ("update".equalsIgnoreCase(ddlAuto) || "create".equalsIgnoreCase(ddlAuto) || "create-drop".equalsIgnoreCase(ddlAuto)) {
             throw new IllegalStateException("DDL_AUTO must be validate or none in production.");
         }
-        if (seedDemoData || seedAdmin || databasePatchEnabled) {
+        if (seedDemoData || seedAdmin || seedLegacyData || databasePatchEnabled) {
             throw new IllegalStateException("Seeders and database patch runners must be disabled in production.");
         }
     }

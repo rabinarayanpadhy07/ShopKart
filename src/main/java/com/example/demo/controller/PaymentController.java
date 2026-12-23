@@ -9,6 +9,8 @@ import com.example.demo.repository.AddressRepository;
 import com.example.demo.service.PaymentService;
 import com.razorpay.RazorpayException;
 import jakarta.servlet.http.HttpServletRequest;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -23,6 +25,8 @@ import java.util.stream.Collectors;
 @CrossOrigin(origins = "${spring.web.cors.allowed-origins:http://localhost:5174}", allowCredentials = "true")
 @RequestMapping("/api/payment")
 public class PaymentController {
+
+    private static final Logger logger = LoggerFactory.getLogger(PaymentController.class);
 
     @Autowired
     private PaymentService paymentService;
@@ -113,10 +117,10 @@ public class PaymentController {
         } catch (IllegalStateException e) {
             return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(e.getMessage());
         } catch (RazorpayException e) {
-            e.printStackTrace();
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body("Error creating Razorpay order: " + e.getMessage());
+            logger.error("Error creating Razorpay order", e);
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body("Error creating Razorpay order");
         } catch (Exception e) {
-            e.printStackTrace();
+            logger.warn("Invalid payment create request: {}", e.getMessage());
             return ResponseEntity.status(HttpStatus.BAD_REQUEST).body("Invalid request data: " + e.getMessage());
         }
     }
@@ -127,19 +131,21 @@ public class PaymentController {
     @PostMapping("/verify")
     public ResponseEntity<String> verifyPayment(@RequestBody Map<String, Object> requestBody, HttpServletRequest request) {
         try {
-            // Fetch authenticated user
             User user = (User) request.getAttribute("authenticatedUser");
             if (user == null) {
                 return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body("User not authenticated");
             }
             int userId = user.getUserId();
-            
-            // Extract Razorpay payment details
-            String razorpayOrderId = (String) requestBody.get("razorpayOrderId");
-            String razorpayPaymentId = (String) requestBody.get("razorpayPaymentId");
-            String razorpaySignature = (String) requestBody.get("razorpaySignature");
 
-            // Call the payment service to verify the payment
+            Object orderIdObj = requestBody != null ? requestBody.get("razorpayOrderId") : null;
+            Object paymentIdObj = requestBody != null ? requestBody.get("razorpayPaymentId") : null;
+            Object signatureObj = requestBody != null ? requestBody.get("razorpaySignature") : null;
+            if (!(orderIdObj instanceof String razorpayOrderId) || razorpayOrderId.isBlank()
+                    || !(paymentIdObj instanceof String razorpayPaymentId) || razorpayPaymentId.isBlank()
+                    || !(signatureObj instanceof String razorpaySignature) || razorpaySignature.isBlank()) {
+                return ResponseEntity.status(HttpStatus.BAD_REQUEST).body("Missing required payment verification fields");
+            }
+
             boolean isVerified = paymentService.verifyPayment(razorpayOrderId, razorpayPaymentId, razorpaySignature, userId);
 
             if (isVerified) {
@@ -147,9 +153,11 @@ public class PaymentController {
             } else {
                 return ResponseEntity.status(HttpStatus.BAD_REQUEST).body("Payment verification failed");
             }
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(e.getMessage());
         } catch (Exception e) {
-            e.printStackTrace();
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body("Error verifying payment: " + e.getMessage());
+            logger.error("Error verifying payment", e);
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body("Error verifying payment");
         }
     }
 }

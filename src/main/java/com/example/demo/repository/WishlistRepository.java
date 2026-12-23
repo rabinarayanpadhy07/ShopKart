@@ -9,7 +9,7 @@ import java.util.Optional;
 
 @Repository
 public interface WishlistRepository extends JpaRepository<WishlistItem, Integer> {
-    @Query("SELECT w FROM WishlistItem w WHERE w.user.userId = :userId ORDER BY w.createdAt DESC")
+    @Query("SELECT w FROM WishlistItem w JOIN FETCH w.product p LEFT JOIN FETCH p.category WHERE w.user.userId = :userId ORDER BY w.createdAt DESC")
     List<WishlistItem> findByUserId(int userId);
 
     @Query("SELECT w FROM WishlistItem w WHERE w.user.userId = :userId AND w.product.productId = :productId")

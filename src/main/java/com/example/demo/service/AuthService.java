@@ -1,9 +1,9 @@
 package com.example.demo.service;
 
+import java.net.URLEncoder;
 import java.time.LocalDateTime;
 import java.util.Date;
 import java.util.Optional;
-import java.util.List;
 
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
@@ -18,6 +18,7 @@ import com.example.demo.repository.JWTTokenRepository;
 import com.example.demo.repository.UserRepository;
 
 import io.jsonwebtoken.Claims;
+import io.jsonwebtoken.JwtParser;
 import io.jsonwebtoken.Jwts;
 
 import io.jsonwebtoken.security.Keys;
@@ -38,11 +39,15 @@ public class AuthService {
     private static final Logger logger = LoggerFactory.getLogger(AuthService.class);
 
     private final SecretKey SIGNING_KEY;
+    private final JwtParser jwtParser;
 
-    // In-memory revocation list so logout takes effect immediately without a
-    // DB round-trip on every request. Entries are keyed by raw token and
-    // pruned once their own expiration passes (bounded by jwt.expiration).
+    // In-memory revocation lists so logout and admin role changes take effect
+    // immediately without a DB round-trip on every request. Expired entries
+    // are periodically pruned to keep heap usage bounded.
     private final ConcurrentHashMap<String, Long> revokedTokens = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Integer, Long> userTokensInvalidBeforeMs = new ConcurrentHashMap<>();
+    private volatile long lastRevocationCleanupMs = 0L;
+    private static final long CLEANUP_INTERVAL_MS = 60_000L;
 
     private final UserRepository userRepository;
     private final JWTTokenRepository jwtTokenRepository;
@@ -71,6 +76,7 @@ public class AuthService {
             throw new IllegalArgumentException("JWT_SECRET in application.properties must be at least 64 bytes long for HS512.");
         }
         this.SIGNING_KEY = Keys.hmacShaKeyFor(jwtSecret.getBytes(StandardCharsets.UTF_8));
+        this.jwtParser = Jwts.parser().verifyWith(this.SIGNING_KEY).build();
     }
 
     public AuthService(UserRepository userRepository, JWTTokenRepository jwtTokenRepository, String jwtSecret) {
@@ -107,13 +113,15 @@ public class AuthService {
     }
 
     private String generateNewToken(User user) {
+        long nowMs = System.currentTimeMillis();
         return Jwts.builder()
                 .subject(user.getUsername())
                 .claim("userId", user.getUserId())
                 .claim("role", user.getRole().name())
                 .claim("email", user.getEmail())
-                .issuedAt(new Date())
-                .expiration(new Date(System.currentTimeMillis() + jwtExpirationMs))
+                .claim("iatMs", nowMs)
+                .issuedAt(new Date(nowMs))
+                .expiration(new Date(nowMs + jwtExpirationMs))
                 .signWith(SIGNING_KEY, Jwts.SIG.HS512)
                 .compact();
     }
@@ -124,10 +132,18 @@ public class AuthService {
     }
 
     public void logout(User user, String token) {
-        if (user != null && user.getUserId() != null) {
-            jwtTokenRepository.deleteByUserId(user.getUserId());
-        }
         revokeToken(token);
+    }
+
+    /**
+     * Immediately invalidates all previously issued tokens for a user (e.g., when
+     * an admin changes the user's role or email). Note: single-instance in memory.
+     */
+    public void invalidateUserTokens(Integer userId) {
+        if (userId != null) {
+            userTokensInvalidBeforeMs.put(userId, System.currentTimeMillis());
+            pruneExpiredRevocations(System.currentTimeMillis());
+        }
     }
 
     /**
@@ -140,10 +156,22 @@ public class AuthService {
         }
         try {
             long expiryMs = parseClaims(token).getExpiration().getTime();
+            long now = System.currentTimeMillis();
             revokedTokens.put(token, expiryMs);
+            pruneExpiredRevocations(now);
         } catch (Exception e) {
             logger.debug("Could not record revocation for token: {}", e.getMessage());
         }
+    }
+
+    private void pruneExpiredRevocations(long now) {
+        if (now - lastRevocationCleanupMs < CLEANUP_INTERVAL_MS) {
+            return;
+        }
+        lastRevocationCleanupMs = now;
+        revokedTokens.entrySet().removeIf(entry -> entry.getValue() < now);
+        long cutoff = now - jwtExpirationMs;
+        userTokensInvalidBeforeMs.entrySet().removeIf(entry -> entry.getValue() < cutoff);
     }
 
     private boolean isRevoked(String token) {
@@ -152,7 +180,6 @@ public class AuthService {
             return false;
         }
         if (expiryMs < System.currentTimeMillis()) {
-            // Naturally expired since revocation - safe to forget, crypto check will reject it anyway.
             revokedTokens.remove(token);
             return false;
         }
@@ -172,10 +199,20 @@ public class AuthService {
             return false;
         }
         try {
-            Jwts.parser()
-                .verifyWith(SIGNING_KEY)
-                .build()
-                .parseSignedClaims(token);
+            Claims claims = jwtParser.parseSignedClaims(token).getPayload();
+            Object userIdObj = claims.get("userId");
+            if (userIdObj instanceof Number num) {
+                Long invalidBefore = userTokensInvalidBeforeMs.get(num.intValue());
+                if (invalidBefore != null) {
+                    Object iatMsObj = claims.get("iatMs");
+                    long issuedMs = (iatMsObj instanceof Number iatNum)
+                            ? iatNum.longValue()
+                            : (claims.getIssuedAt() != null ? claims.getIssuedAt().getTime() : 0L);
+                    if (issuedMs <= invalidBefore) {
+                        return false;
+                    }
+                }
+            }
             return true;
         } catch (Exception e) {
             logger.debug("Cryptographic token validation failed: {}", e.getMessage());
@@ -184,11 +221,7 @@ public class AuthService {
     }
 
     public Claims parseClaims(String token) {
-        return Jwts.parser()
-                .verifyWith(SIGNING_KEY)
-                .build()
-                .parseSignedClaims(token)
-                .getPayload();
+        return jwtParser.parseSignedClaims(token).getPayload();
     }
 
     /**
@@ -249,7 +282,8 @@ public class AuthService {
     }
 
     public User authenticateGoogleUser(String idToken, Role expectedRole) {
-        String url = "https://oauth2.googleapis.com/tokeninfo?id_token=" + idToken;
+        String encodedToken = URLEncoder.encode(idToken, StandardCharsets.UTF_8);
+        String url = "https://oauth2.googleapis.com/tokeninfo?id_token=" + encodedToken;
         try {
             ResponseEntity<Map> responseEntity = restTemplate.getForEntity(url, Map.class);
             if (!responseEntity.getStatusCode().is2xxSuccessful() || responseEntity.getBody() == null) {

@@ -4,6 +4,7 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import jakarta.persistence.CascadeType;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
@@ -32,6 +33,7 @@ public class User {
     @Column(nullable = false, unique = true) // Ensures that the email is unique and cannot be null.
     private String email; // Stores the user's email for communication and login.
 
+    @JsonIgnore
     @Column(nullable = false) // Ensures that the password cannot be null.
     private String password; // Stores the hashed password for user authentication.
 
@@ -45,6 +47,7 @@ public class User {
     @Column(nullable = false) // Ensures the updated timestamp is set and can be updated.
     private LocalDateTime updatedAt = LocalDateTime.now(); // Automatically updates the timestamp on modification.
 
+    @JsonIgnore
     @OneToMany(mappedBy = "user", cascade = CascadeType.ALL, orphanRemoval = true)
     private List<CartItem> cartItems = new ArrayList<>();
 

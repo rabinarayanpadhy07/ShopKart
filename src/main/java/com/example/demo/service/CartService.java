@@ -10,7 +10,9 @@ import com.example.demo.repository.ProductRepository;
 import com.example.demo.repository.UserRepository;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
+import java.math.BigDecimal;
 import java.util.*;
 
 @Service
@@ -29,11 +31,13 @@ public class CartService {
 	private ProductImageRepository productImageRepository;
 
 	// Get the total cart item count for a user
+	@Transactional(readOnly = true)
 	public int getCartItemCount(int userId) {
 		return cartRepository.countTotalItems(userId);
 	}
 
 	// Add an item to the cart
+	@Transactional
 	public void addToCart(int userId, int productId, int quantity) {
 		if (quantity <= 0) {
 			throw new IllegalArgumentException("Quantity must be greater than 0");
@@ -61,6 +65,7 @@ public class CartService {
 	}
 
 	// Get Cart Items for a User (with known username/role to avoid redundant user DB query)
+	@Transactional(readOnly = true)
 	public Map<String, Object> getCartItems(int userId, String username, String role) {
 		List<CartItem> cartItems = cartRepository.findCartItemsWithProductDetails(userId);
 
@@ -69,9 +74,9 @@ public class CartService {
 		response.put("role", role);
 
 		List<Map<String, Object>> products = new ArrayList<>();
-		double overallTotalPrice = 0;
+		BigDecimal overallTotalPrice = BigDecimal.ZERO;
 
-		// Batch fetch all product images in a single query to eliminate N+1
+		// Batch fetch all product images in a single ordered query to eliminate N+1
 		List<Integer> productIds = cartItems.stream()
 				.map(item -> item.getProduct().getProductId())
 				.distinct()
@@ -79,7 +84,7 @@ public class CartService {
 
 		Map<Integer, String> firstImageMap = new HashMap<>();
 		if (!productIds.isEmpty()) {
-			List<ProductImage> productImages = productImageRepository.findByProduct_ProductIdIn(productIds);
+			List<ProductImage> productImages = productImageRepository.findByProduct_ProductIdInOrderByImageIdAsc(productIds);
 			for (ProductImage image : productImages) {
 				if (image != null && image.getProduct() != null) {
 					firstImageMap.putIfAbsent(image.getProduct().getProductId(), image.getImageUrl());
@@ -92,6 +97,7 @@ public class CartService {
 			Product product = cartItem.getProduct();
 
 			String imageUrl = firstImageMap.getOrDefault(product.getProductId(), "default-image-url");
+			BigDecimal itemTotal = product.getPrice().multiply(BigDecimal.valueOf(cartItem.getQuantity()));
 
 			productDetails.put("product_id", product.getProductId());
 			productDetails.put("image_url", imageUrl);
@@ -99,10 +105,10 @@ public class CartService {
 			productDetails.put("description", product.getDescription());
 			productDetails.put("price_per_unit", product.getPrice());
 			productDetails.put("quantity", cartItem.getQuantity());
-			productDetails.put("total_price", cartItem.getQuantity() * product.getPrice().doubleValue());
+			productDetails.put("total_price", itemTotal);
 
 			products.add(productDetails);
-			overallTotalPrice += cartItem.getQuantity() * product.getPrice().doubleValue();
+			overallTotalPrice = overallTotalPrice.add(itemTotal);
 		}
 
 		Map<String, Object> cart = new HashMap<>();
@@ -114,6 +120,7 @@ public class CartService {
 	}
 
 	// Get Cart Items for a User (fallback if username/role unknown)
+	@Transactional(readOnly = true)
 	public Map<String, Object> getCartItems(int userId) {
 		User user = userRepository.findById(userId)
 				.orElseThrow(() -> new IllegalArgumentException("User not found"));
@@ -121,6 +128,7 @@ public class CartService {
 	}
 
 	// Update Cart Item Quantity
+	@Transactional
 	public void updateCartItemQuantity(int userId, int productId, int quantity) {
 		if (quantity < 0) {
 			throw new IllegalArgumentException("Quantity cannot be negative");
@@ -155,6 +163,7 @@ public class CartService {
 	}
 
 	// Delete Cart Item
+	@Transactional
 	public void deleteCartItem(int userId, int productId) {
 		cartRepository.deleteCartItem(userId, productId);
 	}

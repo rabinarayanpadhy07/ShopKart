@@ -37,6 +37,7 @@ public class WishlistService {
         return wishlistRepository.findByUserId(user.getUserId());
     }
 
+    @Transactional(readOnly = true)
     public List<Map<String, Object>> getDetailedWishlistForUser(User user) {
         List<WishlistItem> wishlist = wishlistRepository.findByUserId(user.getUserId());
         List<Map<String, Object>> detailedWishlist = new ArrayList<>();
@@ -51,7 +52,7 @@ public class WishlistService {
 
         Map<Integer, String> firstImageMap = new HashMap<>();
         if (!productIds.isEmpty()) {
-            List<ProductImage> productImages = productImageRepository.findByProduct_ProductIdIn(productIds);
+            List<ProductImage> productImages = productImageRepository.findByProduct_ProductIdInOrderByImageIdAsc(productIds);
             for (ProductImage img : productImages) {
                 if (img != null && img.getProduct() != null) {
                     firstImageMap.putIfAbsent(img.getProduct().getProductId(), img.getImageUrl());

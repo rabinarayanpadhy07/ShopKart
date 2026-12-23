@@ -6,15 +6,52 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.EnumMap;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 @Service
 public class OrderService {
+
+    private static final Map<OrderStatus, Set<OrderStatus>> ALLOWED_TRANSITIONS = buildAllowedTransitions();
+
+    private static Map<OrderStatus, Set<OrderStatus>> buildAllowedTransitions() {
+        Map<OrderStatus, Set<OrderStatus>> map = new EnumMap<>(OrderStatus.class);
+        map.put(OrderStatus.PENDING, EnumSet.of(OrderStatus.CONFIRMED, OrderStatus.SUCCESS, OrderStatus.FAILED, OrderStatus.CANCELLED));
+        map.put(OrderStatus.SUCCESS, EnumSet.of(OrderStatus.CONFIRMED, OrderStatus.PROCESSING, OrderStatus.SHIPPED, OrderStatus.CANCELLED));
+        map.put(OrderStatus.CONFIRMED, EnumSet.of(OrderStatus.PROCESSING, OrderStatus.SHIPPED, OrderStatus.CANCELLED));
+        map.put(OrderStatus.PROCESSING, EnumSet.of(OrderStatus.SHIPPED, OrderStatus.CANCELLED));
+        map.put(OrderStatus.SHIPPED, EnumSet.of(OrderStatus.OUT_FOR_DELIVERY, OrderStatus.DELIVERED));
+        map.put(OrderStatus.OUT_FOR_DELIVERY, EnumSet.of(OrderStatus.DELIVERED));
+        map.put(OrderStatus.DELIVERED, EnumSet.of(OrderStatus.RETURN_REQUESTED, OrderStatus.RETURNED, OrderStatus.REFUNDED));
+        map.put(OrderStatus.RETURN_REQUESTED, EnumSet.of(OrderStatus.RETURN_APPROVED, OrderStatus.RETURN_REJECTED, OrderStatus.DELIVERED));
+        map.put(OrderStatus.RETURN_APPROVED, EnumSet.of(OrderStatus.ITEM_PICKED_UP, OrderStatus.RETURNED, OrderStatus.REFUNDED));
+        map.put(OrderStatus.RETURN_REJECTED, EnumSet.of(OrderStatus.DELIVERED));
+        map.put(OrderStatus.ITEM_PICKED_UP, EnumSet.of(OrderStatus.RETURNED, OrderStatus.REFUNDED));
+        map.put(OrderStatus.RETURNED, EnumSet.of(OrderStatus.REFUNDED));
+        map.put(OrderStatus.FAILED, EnumSet.noneOf(OrderStatus.class));
+        map.put(OrderStatus.CANCELLED, EnumSet.noneOf(OrderStatus.class));
+        map.put(OrderStatus.REFUNDED, EnumSet.noneOf(OrderStatus.class));
+        return map;
+    }
+
+    private static boolean hadStockDeducted(OrderStatus status) {
+        return status == OrderStatus.SUCCESS
+                || status == OrderStatus.CONFIRMED
+                || status == OrderStatus.PROCESSING
+                || status == OrderStatus.SHIPPED
+                || status == OrderStatus.OUT_FOR_DELIVERY
+                || status == OrderStatus.DELIVERED
+                || status == OrderStatus.RETURN_REQUESTED
+                || status == OrderStatus.RETURN_APPROVED
+                || status == OrderStatus.RETURN_REJECTED
+                || status == OrderStatus.ITEM_PICKED_UP;
+    }
 
     @Autowired
     private OrderRepository orderRepository;
@@ -56,13 +93,11 @@ public class OrderService {
                 productsMap.put(p.getProductId(), p);
             }
 
-            // Batch fetch images to avoid N+1 query
-            List<ProductImage> productImages = productImageRepository.findByProduct_ProductIdIn(productIds);
+            // Batch fetch images to avoid N+1 query (ordered deterministically by imageId)
+            List<ProductImage> productImages = productImageRepository.findByProduct_ProductIdInOrderByImageIdAsc(productIds);
             Map<Integer, String> firstImageUrlMap = new HashMap<>();
             for (ProductImage img : productImages) {
-                if (!firstImageUrlMap.containsKey(img.getProduct().getProductId())) {
-                    firstImageUrlMap.put(img.getProduct().getProductId(), img.getImageUrl());
-                }
+                firstImageUrlMap.putIfAbsent(img.getProduct().getProductId(), img.getImageUrl());
             }
 
             for (OrderItem item : orderItems) {
@@ -129,42 +164,29 @@ public class OrderService {
                 order, current, OrderStatus.CANCELLED, user.getUsername(), "Cancelled: " + reason);
         orderStatusHistoryRepository.save(history);
 
-        // Restore inventory stock levels (batched instead of one find+save per item)
-        List<OrderItem> items = orderItemRepository.findByOrderId(orderId);
-        restoreStock(items, true);
+        // Restore inventory stock levels only if stock was previously deducted (never for PENDING/FAILED)
+        if (hadStockDeducted(current)) {
+            List<OrderItem> items = orderItemRepository.findByOrderId(orderId);
+            restoreStock(items, true);
+        }
 
         return order;
     }
 
     /**
-     * Batch-restores stock for a set of order items in a single findAllById/saveAll
-     * pair instead of one find+save round-trip per item.
-     * @param strict if true, throws when an item's product no longer exists (matches
-     *               the pre-existing cancel/CANCELLED-transition behavior); if false,
-     *               silently skips missing products (matches the return/refund behavior).
+     * Atomically restores stock for a set of order items using SQL UPDATE statements
+     * to avoid lost updates under concurrent cancellations/verifications.
      */
     private void restoreStock(List<OrderItem> items, boolean strict) {
         if (items.isEmpty()) {
             return;
         }
-        List<Integer> productIds = items.stream().map(OrderItem::getProductId).distinct().toList();
-        Map<Integer, Product> productsMap = new HashMap<>();
-        for (Product p : productRepository.findAllById(productIds)) {
-            productsMap.put(p.getProductId(), p);
-        }
-        List<Product> toSave = new ArrayList<>();
         for (OrderItem item : items) {
-            Product product = productsMap.get(item.getProductId());
-            if (product == null) {
-                if (strict) {
-                    throw new RuntimeException("Product not found: " + item.getProductId());
-                }
-                continue;
+            int updated = productRepository.incrementStock(item.getProductId(), item.getQuantity());
+            if (updated == 0 && strict) {
+                throw new RuntimeException("Product not found: " + item.getProductId());
             }
-            product.setStock(product.getStock() + item.getQuantity());
-            toSave.add(product);
         }
-        productRepository.saveAll(toSave);
     }
 
     /**
@@ -209,6 +231,7 @@ public class OrderService {
     /**
      * Admin method to fetch all orders with detailed item information.
      */
+    @Transactional(readOnly = true)
     public List<Map<String, Object>> getAllOrdersDetailed() {
         List<Order> orders = orderRepository.findAllByOrderByCreatedAtDesc();
         if (orders.isEmpty()) {
@@ -289,12 +312,15 @@ public class OrderService {
 
         // Handle specific stock reversals or refund completions on status update
         if (newStatus == OrderStatus.CANCELLED) {
-            // Restore stock if transition to cancelled
-            List<OrderItem> items = orderItemRepository.findByOrderId(orderId);
-            restoreStock(items, true);
+            order.setCancellationReason(auditComments);
+            order.setCancellationTimestamp(LocalDateTime.now());
+            if (hadStockDeducted(previous)) {
+                List<OrderItem> items = orderItemRepository.findByOrderId(orderId);
+                restoreStock(items, true);
+            }
         } else if (newStatus == OrderStatus.RETURNED || newStatus == OrderStatus.REFUNDED) {
-            // Optional: Restore stock when return is successfully processed/refunded
-            if (previous == OrderStatus.RETURN_REQUESTED || previous == OrderStatus.RETURN_APPROVED || previous == OrderStatus.ITEM_PICKED_UP) {
+            if (previous == OrderStatus.DELIVERED || previous == OrderStatus.RETURN_REQUESTED
+                    || previous == OrderStatus.RETURN_APPROVED || previous == OrderStatus.ITEM_PICKED_UP) {
                 List<OrderItem> items = orderItemRepository.findByOrderId(orderId);
                 restoreStock(items, false);
             }
@@ -310,22 +336,19 @@ public class OrderService {
     }
 
     private void validateTransition(OrderStatus current, OrderStatus next) {
-        // Hard limits on terminal status modifications
         if (current == OrderStatus.CANCELLED) {
             throw new RuntimeException("Cannot modify status of a cancelled order");
         }
         if (current == OrderStatus.REFUNDED) {
             throw new RuntimeException("Cannot modify status of a refunded order");
         }
-
-        // Restrict transitions from DELIVERED
-        if (current == OrderStatus.DELIVERED) {
-            if (next != OrderStatus.RETURN_REQUESTED && next != OrderStatus.RETURNED && next != OrderStatus.REFUNDED) {
-                throw new RuntimeException("Delivered orders can only transition to return or refund statuses");
-            }
+        Set<OrderStatus> allowed = ALLOWED_TRANSITIONS.getOrDefault(current, EnumSet.noneOf(OrderStatus.class));
+        if (!allowed.contains(next)) {
+            throw new RuntimeException("Invalid status transition from " + current + " to " + next);
         }
     }
 
+    @Transactional(readOnly = true)
     public Map<String, Object> getOrderDetailed(String orderId) {
         Order order = orderRepository.findById(orderId).orElse(null);
         if (order == null) {
@@ -365,6 +388,7 @@ public class OrderService {
         return map;
     }
 
+    @Transactional(readOnly = true)
     public List<OrderStatusHistory> getStatusHistory(String orderId) {
         return orderStatusHistoryRepository.findByOrderId(orderId);
     }

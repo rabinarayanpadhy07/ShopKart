@@ -16,31 +16,23 @@ public class AddressService {
     @Autowired
     private AddressRepository addressRepository;
 
+    @Transactional(readOnly = true)
     public List<Address> getAddressesForUser(User user) {
         return addressRepository.findByUserId(user.getUserId());
     }
 
     @Transactional
     public Address addAddress(User user, Address address) {
+        // Prevent IDOR / mass-assignment overwrite of another user's address row
+        address.setId(null);
         address.setUser(user);
         address.setCreatedAt(LocalDateTime.now());
         address.setUpdatedAt(LocalDateTime.now());
 
         if (address.isDefault()) {
-            // Unset other default addresses
-            List<Address> addresses = addressRepository.findByUserId(user.getUserId());
-            for (Address a : addresses) {
-                if (a.isDefault()) {
-                    a.setDefault(false);
-                    addressRepository.save(a);
-                }
-            }
-        } else {
-            // If it is the first address, make it default automatically
-            List<Address> addresses = addressRepository.findByUserId(user.getUserId());
-            if (addresses.isEmpty()) {
-                address.setDefault(true);
-            }
+            addressRepository.clearDefaultForUser(user.getUserId());
+        } else if (!addressRepository.existsByUser_UserId(user.getUserId())) {
+            address.setDefault(true);
         }
 
         return addressRepository.save(address);
@@ -64,14 +56,7 @@ public class AddressService {
         address.setUpdatedAt(LocalDateTime.now());
 
         if (addressDetails.isDefault() && !address.isDefault()) {
-            // Unset other default addresses
-            List<Address> addresses = addressRepository.findByUserId(user.getUserId());
-            for (Address a : addresses) {
-                if (a.isDefault() && !a.getId().equals(address.getId())) {
-                    a.setDefault(false);
-                    addressRepository.save(a);
-                }
-            }
+            addressRepository.clearDefaultForUser(user.getUserId());
             address.setDefault(true);
         }
 
@@ -90,7 +75,6 @@ public class AddressService {
         boolean wasDefault = address.isDefault();
         addressRepository.delete(address);
 
-        // If the deleted address was default, make the next one default
         if (wasDefault) {
             List<Address> addresses = addressRepository.findByUserId(user.getUserId());
             if (!addresses.isEmpty()) {
@@ -110,14 +94,11 @@ public class AddressService {
             throw new RuntimeException("Unauthorized to modify this address");
         }
 
-        List<Address> addresses = addressRepository.findByUserId(user.getUserId());
-        for (Address a : addresses) {
-            if (a.isDefault()) {
-                a.setDefault(false);
-                addressRepository.save(a);
-            }
+        if (address.isDefault()) {
+            return address;
         }
 
+        addressRepository.clearDefaultForUser(user.getUserId());
         address.setDefault(true);
         address.setUpdatedAt(LocalDateTime.now());
         return addressRepository.save(address);

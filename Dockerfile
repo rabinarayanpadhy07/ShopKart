@@ -2,22 +2,19 @@
 FROM maven:3.9.6-eclipse-temurin-17 AS backend-builder
 WORKDIR /app
 
-# Copy the pom.xml and dependency definitions first to leverage Docker cache
 COPY pom.xml ./
-COPY mvnw ./
-COPY .mvn ./.mvn/
-# Fetch dependencies
 RUN mvn dependency:go-offline -B
 
-# Copy backend source
 COPY src ./src/
+RUN mvn package -DskipTests -B
 
-# Package the application (skip tests as they require a running database)
-RUN mvn clean package -DskipTests
-
-# Stage 2: Run the Spring Boot application
+# Stage 2: Run the Spring Boot application as non-root with proper SIGTERM forwarding
 FROM eclipse-temurin:17-jre-alpine
 WORKDIR /app
-COPY --from=backend-builder /app/target/shopkart-0.0.1-SNAPSHOT.jar app.jar
+RUN addgroup -S spring && adduser -S spring -G spring
+COPY --from=backend-builder --chown=spring:spring /app/target/shopkart-0.0.1-SNAPSHOT.jar app.jar
+USER spring:spring
 EXPOSE 9090
-ENTRYPOINT ["sh", "-c", "java $JAVA_OPTS -jar app.jar"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
+  CMD wget -qO- http://localhost:9090/api/health || exit 1
+ENTRYPOINT ["sh", "-c", "exec java $JAVA_OPTS -jar app.jar"]

@@ -73,13 +73,22 @@ public class ProductService {
 
     private volatile List<String> cachedBrands = null;
     private volatile long lastBrandCacheTime = 0;
-    private static final long BRAND_CACHE_TTL_MS = 300_000; // 5 minutes
+    private volatile List<Category> cachedCategories = null;
+    private volatile long lastCategoryCacheTime = 0;
+    private static final long CACHE_TTL_MS = 300_000; // 5 minutes
+
+    public void invalidateCatalogCaches() {
+        cachedBrands = null;
+        lastBrandCacheTime = 0;
+        cachedCategories = null;
+        lastCategoryCacheTime = 0;
+    }
 
     public List<String> getDistinctBrands() {
         long now = System.currentTimeMillis();
-        if (cachedBrands == null || (now - lastBrandCacheTime) > BRAND_CACHE_TTL_MS) {
+        if (cachedBrands == null || (now - lastBrandCacheTime) > CACHE_TTL_MS) {
             synchronized (this) {
-                if (cachedBrands == null || (now - lastBrandCacheTime) > BRAND_CACHE_TTL_MS) {
+                if (cachedBrands == null || (now - lastBrandCacheTime) > CACHE_TTL_MS) {
                     cachedBrands = productRepository.findDistinctBrands();
                     lastBrandCacheTime = now;
                 }
@@ -129,6 +138,15 @@ public class ProductService {
     }
 
     public List<Category> getAllCategories() {
-        return categoryRepository.findAll();
+        long now = System.currentTimeMillis();
+        if (cachedCategories == null || (now - lastCategoryCacheTime) > CACHE_TTL_MS) {
+            synchronized (this) {
+                if (cachedCategories == null || (now - lastCategoryCacheTime) > CACHE_TTL_MS) {
+                    cachedCategories = categoryRepository.findAll();
+                    lastCategoryCacheTime = now;
+                }
+            }
+        }
+        return cachedCategories;
     }
 }

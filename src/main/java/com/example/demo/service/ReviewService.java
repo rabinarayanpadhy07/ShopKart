@@ -26,6 +26,7 @@ public class ReviewService {
     @Autowired
     private OrderItemRepository orderItemRepository;
 
+    @Transactional(readOnly = true)
     public List<Review> getReviewsForProduct(int productId) {
         return reviewRepository.findByProductId(productId);
     }
@@ -110,10 +111,17 @@ public class ReviewService {
     }
 
     private void updateProductRatingStats(Product product) {
-        Double avgRating = reviewRepository.getAverageRatingForProduct(product.getProductId());
-        Integer count = reviewRepository.getReviewCountForProduct(product.getProductId());
-        product.setAverageRating(avgRating != null ? avgRating : 0.0);
-        product.setTotalReviews(count != null ? count : 0);
+        Object[] stats = reviewRepository.getRatingStatsForProduct(product.getProductId());
+        Object[] row = (stats != null && stats.length > 0 && stats[0] instanceof Object[] nested) ? nested : stats;
+        if (row != null && row.length >= 2) {
+            double avgRating = row[0] instanceof Number n ? n.doubleValue() : 0.0;
+            int count = row[1] instanceof Number n ? n.intValue() : 0;
+            product.setAverageRating(avgRating);
+            product.setTotalReviews(count);
+        } else {
+            product.setAverageRating(0.0);
+            product.setTotalReviews(0);
+        }
         productRepository.save(product);
     }
 }
